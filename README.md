@@ -18,6 +18,12 @@ margin rate) so liquidation (the -100 floor) stays remote.
   8bp deadband, long/short by sign, never flip a pair in one slice.
 - Sizing: slice notional <=2% equity (rule cap 25%), pair <=6%,
   gross <=16%, 14 planned slices paced for the >=10 fills gate.
+  Qty floored to each instrument's min_qty/qty_increment from
+  GET /v1/instruments (Massive FX whole base units, Kraken 1e-8);
+  crosses (EUR-JPY, EUR-GBP) converted through the USD leg of the
+  quote currency and dropped when that leg is missing. Up to 4
+  ranked candidates per cycle, at most 2 successes, so one venue
+  refusal does not waste the cycle; refusal reasons are journalled.
 - Guards: -0.8% day no-entry, -1.5% cumulative flatten, flatten from
   deadline-2h, rollover pause and New Year close respected, NaN
   fail-closed, journal INTENT/RESULT with lock+fsync, tags

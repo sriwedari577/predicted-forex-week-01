@@ -1,6 +1,6 @@
 // Selftest forex week: pure logic, no network.
 import assert from 'node:assert';
-import { CFG, acceptSymbol, classifyResult, decide, exitPhase, fillsPace, flattenOrders, fxOpen, momentum, notionalUsd, qtyForNotional, readJournal, riskGate, tag, usdPerBase, watchdogOnlyLatch } from './bot.mjs';
+import { CFG, acceptSymbol, classifyResult, decide, exitPhase, fillsPace, flattenOrders, formatQty, fxOpen, momentum, notionalUsd, qtyForNotional, readJournal, riskGate, runCycle, tag, usdPerBase, watchdogOnlyLatch } from './bot.mjs';
 import { mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -15,9 +15,18 @@ ok(tag('abcd1234', 7) === 'mf1.abcd1234.7', 'tag');
 ok(Math.abs(usdPerBase('EUR-USD.KRAKEN', 1.07) - 1.07) < 1e-9, 'usd quote');
 ok(usdPerBase('USD-JPY.MASSIVE_FX', 155) === 1, 'usd base');
 ok(Number.isNaN(usdPerBase('EUR-USD.KRAKEN', NaN)), 'nan price');
-ok(Math.abs(qtyForNotional('EUR-USD.KRAKEN', 2000, 1.0) - 2000) < 1e-6, 'qty eur');
-ok(Math.abs(qtyForNotional('USD-JPY.MASSIVE_FX', 2000, 155) - 2000) < 1e-6, 'qty jpy base usd');
-ok(qtyForNotional('EUR-USD.KRAKEN', 10, 1.0, 100) === 0, 'min qty');
+ok(Math.abs(qtyForNotional('EUR-USD.KRAKEN', 2000, 1.0, 4, 1e-8) - 2000) < 1e-6, 'qty eur');
+ok(Math.abs(qtyForNotional('USD-JPY.MASSIVE_FX', 2000, 155, 1, 1) - 2000) < 1e-6, 'qty jpy base usd');
+ok(qtyForNotional('EUR-USD.KRAKEN', 10, 1.0, 100, 1e-8) === 0, 'min qty');
+ok(qtyForNotional('EUR-USD.KRAKEN', 2000, 1.0) === 0, 'no metadata no qty');
+// Crosses: EUR-JPY via USDJPY leg, EUR-GBP via GBPUSD leg; no leg = no qty.
+ok(qtyForNotional('EUR-JPY.MASSIVE_FX', 2000, 172.7, 1, 1) === 0, 'cross without conversion leg rejected');
+const eurJpyQty = qtyForNotional('EUR-JPY.MASSIVE_FX', 2000, 172.7, 1, 1, 1 / 156);
+ok(Number.isInteger(eurJpyQty) && eurJpyQty > 1700 && eurJpyQty < 1900, 'eur-jpy whole units via conversion');
+ok(Math.abs(notionalUsd('EUR-JPY.MASSIVE_FX', eurJpyQty, 172.7, 1 / 156) - 2000) < 2, 'eur-jpy notional near slice');
+const eurGbpQty = qtyForNotional('EUR-GBP.MASSIVE_FX', 2000, 0.87, 1, 1, 1.34);
+ok(Number.isInteger(eurGbpQty) && Math.abs(eurGbpQty - 1715) <= 1, 'eur-gbp qty via gbp leg');
+ok(formatQty(11.57863, 1) === '11' && formatQty(1715.56, 1) === '1715', 'format whole units');
 ok(Math.abs(notionalUsd('GBP-USD.KRAKEN', 1000, 1.27) - 1270) < 1e-6, 'notional');
 ok(Number.isNaN(notionalUsd('EUR-USD.KRAKEN', 100, NaN)), 'notional nan');
 const up = Array.from({ length: 30 }, (_, i) => 1 + i * 0.001);
@@ -41,17 +50,31 @@ const flat = flattenOrders([{ symbol: 'EUR-USD.KRAKEN', qty: 1000 }, { symbol: '
 ok(flat.length === 2 && flat[0].qty === '1500' && flat[0].side === 'sell' && flat[1].side === 'buy', 'flatten net fx only');
 const ctx = { latched: false };
 const now = Date.parse('2026-12-28T15:00:00Z');
-const orders = decide({ quotes: [{ symbol: 'EUR-USD.KRAKEN', price: 1.07, momentum: 0.002 }, { symbol: 'GBP-USD.KRAKEN', price: 1.27, momentum: -0.003 }, { symbol: 'AUD-USD.KRAKEN', price: 0.65, momentum: 0.0001 }],
+const metaQ = (symbol, price, momentum, extra = {}) => ({ symbol, price, momentum, minQty: 1, qtyStep: symbol.endsWith('MASSIVE_FX') ? 1 : 1e-8, ...extra });
+const orders = decide({ quotes: [metaQ('EUR-USD.KRAKEN', 1.07, 0.002), metaQ('GBP-USD.KRAKEN', 1.27, -0.003), metaQ('AUD-USD.KRAKEN', 0.65, 0.0001)],
   positions: [], equity: 100000, dayRet: 0, cumRet: 0, nowMs: now, fillsCount: 0, elapsedFrac: 0 }, ctx);
 ok(orders.length === 2, 'decide two slices deadband filters third');
+const crossOrders = decide({ quotes: [metaQ('EUR-JPY.MASSIVE_FX', 172.7, 0.004, { usdPerQuote: 1 / 156 }), metaQ('EUR-GBP.MASSIVE_FX', 0.87, -0.003, { usdPerQuote: 1.34 }), metaQ('USD-JPY.MASSIVE_FX', 156, 0.002)],
+  positions: [], equity: 100000, dayRet: 0, cumRet: 0, nowMs: now, fillsCount: 0, elapsedFrac: 0 }, ctx);
+ok(crossOrders.length === 3 && crossOrders.every((o) => /^\d+$/.test(o.qty) && o.notionalUsd <= 2000.01 && o.notionalUsd > 1900), 'cross orders whole qty near slice');
+ok(decide({ quotes: [metaQ('EUR-JPY.MASSIVE_FX', 172.7, 0.004)], positions: [], equity: 100000, dayRet: 0, cumRet: 0, nowMs: now, fillsCount: 0, elapsedFrac: 0 }, ctx).length === 0, 'cross without leg no order');
 ok(orders.every((o) => o.asset_class === 'fx' && o.notionalUsd <= 2000.01), 'slice cap 2%');
 ok(orders.find((o) => o.symbol.startsWith('GBP')).side === 'sell', 'short momentum sell');
-ok(decide({ quotes: orders.map((o) => ({ symbol: o.symbol, price: 1, momentum: 0.01 })), positions: [], equity: NaN, dayRet: 0, cumRet: 0, nowMs: now, fillsCount: 0, elapsedFrac: 0 }, ctx).length === 0, 'nan equity no orders');
-ok(decide({ quotes: [{ symbol: 'EUR-USD.KRAKEN', price: 1.07, momentum: 0.002 }], positions: [], equity: 100000, dayRet: 0, cumRet: 0, nowMs: now, fillsCount: 0, elapsedFrac: 0 }, { latched: true }).length === 0, 'latched no orders');
+ok(decide({ quotes: orders.map((o) => metaQ(o.symbol, 1, 0.01)), positions: [], equity: NaN, dayRet: 0, cumRet: 0, nowMs: now, fillsCount: 0, elapsedFrac: 0 }, ctx).length === 0, 'nan equity no orders');
+ok(decide({ quotes: [metaQ('EUR-USD.KRAKEN', 1.07, 0.002)], positions: [], equity: 100000, dayRet: 0, cumRet: 0, nowMs: now, fillsCount: 0, elapsedFrac: 0 }, { latched: true }).length === 0, 'latched no orders');
 const dir = mkdtempSync(join(tmpdir(), 'fx-'));
 const jp = join(dir, 'journal.log');
 writeFileSync(jp, 'INTENT mf1.abcd1234.1\nRESULT mf1.abcd1234.1 filled EUR-USD.KRAKEN 100\nLATCH watchdog-stale\n');
 const prior = readJournal(jp);
 ok(prior.fills.size === 1 && prior.maxTag === 1, 'journal fills/tag');
 ok(watchdogOnlyLatch(prior) === true, 'watchdog only latch');
+// runCycle fallback: first candidate refused, next two succeed, cap 2.
+const jp2 = join(dir, 'journal2.log');
+let tagN = 0;
+const ctx2 = { journalPath: jp2, fills: new Set(), latched: false, tagger: { next: () => { tagN++; const id = tag('abcd1234', tagN); writeFileSync(jp2, `INTENT ${id}\n`, { flag: 'a' }); return id; } } };
+let calls = 0;
+const client = { postOrder: async (p) => { calls++; if (calls === 1) throw new Error('HTTP 422 /v1/orders: order_refused volume_cap'); return { order: { status: 'accepted', client_order_id: p.client_order_id } }; } };
+const cand = crossOrders.map((o) => ({ ...o, budgetUsd: 4000 }));
+const res2 = await runCycle(client, ctx2, cand);
+ok(res2.length === 3 && res2[0].why === 'send-error' && res2.slice(1).every((r) => r.why === 'ack'), 'fallback after refusal');
 console.log(`selftest ${n}/${n} PASS`);

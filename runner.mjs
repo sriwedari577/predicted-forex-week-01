@@ -10,6 +10,14 @@ const journalPath = process.env.JOURNAL_PATH || './journal.log';
 const pollSec = Math.max(60, Number(process.env.POLL_INTERVAL_SEC) || 300);
 const FALLBACK = ['EUR-USD.KRAKEN', 'GBP-USD.KRAKEN', 'AUD-USD.KRAKEN', 'USD-CAD.KRAKEN',
   'USD-CHF.MASSIVE_FX', 'USD-JPY.MASSIVE_FX', 'EUR-JPY.MASSIVE_FX', 'EUR-GBP.MASSIVE_FX'];
+// Last-seen instrument metadata (28 Dec): MASSIVE_FX whole base units,
+// KRAKEN 1e-8 steps with min_qty 4-7. Live discovery overrides these.
+const FALLBACK_META = {
+  'EUR-USD.KRAKEN': { minQty: 4, qtyStep: 1e-8 }, 'GBP-USD.KRAKEN': { minQty: 4, qtyStep: 1e-8 },
+  'AUD-USD.KRAKEN': { minQty: 7, qtyStep: 1e-8 }, 'USD-CAD.KRAKEN': { minQty: 5, qtyStep: 1e-8 },
+  'USD-CHF.KRAKEN': { minQty: 5, qtyStep: 1e-8 }, 'USD-CHF.MASSIVE_FX': { minQty: 1, qtyStep: 1 }, 'USD-JPY.MASSIVE_FX': { minQty: 1, qtyStep: 1 },
+  'EUR-JPY.MASSIVE_FX': { minQty: 1, qtyStep: 1 }, 'EUR-GBP.MASSIVE_FX': { minQty: 1, qtyStep: 1 },
+};
 
 async function api(path, init = {}) {
   const method = (init.method || 'GET').toUpperCase();
@@ -40,10 +48,10 @@ async function seedCloses(krakenPair) {
     return closes;
   } catch (e) { console.warn('ohlc', krakenPair, e.message); return []; }
 }
-async function quotes(symbols) {
+async function quotes(symbols, meta = {}) {
   // Per-pair fetch: one unknown/slow Kraken pair must never zero all quotes
   // (batch Ticker is all-or-nothing; USDMXN is not a Kraken pair).
-  const wanted = [...new Set(symbols.map((s) => PAIRS[s]).filter(Boolean))];
+  const wanted = [...new Set([...symbols.map((s) => PAIRS[s]).filter(Boolean), 'GBPUSD', 'USDJPY'])];
   const byPair = {};
   await Promise.all(wanted.map(async (kp) => {
     for (let attempt = 0; attempt < 2; attempt++) {
@@ -59,12 +67,27 @@ async function quotes(symbols) {
   }));
   const priceOf = (kp) => byPair[kp] ?? byPair[`Z${kp.slice(0, 3)}Z${kp.slice(3)}`] ?? byPair[`X${kp.slice(0, 3)}Z${kp.slice(3)}`];
   const out = [];
+  // USD per one unit of a currency, from the same Kraken quotes: direct
+  // XXXUSD price, else inverse of USDXXX. Crosses (EUR-JPY, EUR-GBP) are
+  // sized through this leg; without it they are dropped, never assumed 1.
+  const usdPerCcy = (ccy) => {
+    if (ccy === 'USD') return 1;
+    const direct = priceOf(`${ccy}USD`);
+    if (Number.isFinite(direct) && direct > 0) return direct;
+    const inverse = priceOf(`USD${ccy}`);
+    if (Number.isFinite(inverse) && inverse > 0) return 1 / inverse;
+    return NaN;
+  };
   await Promise.all(symbols.map(async (symbol) => {
     const kp = PAIRS[symbol];
     const price = priceOf(kp);
     if (!Number.isFinite(price)) return;
+    const quoteCcy = symbol.split('.')[0].split('-')[1];
+    const usdPerQuote = usdPerCcy(quoteCcy);
+    if (!Number.isFinite(usdPerQuote)) return;
+    const m = meta[symbol] || FALLBACK_META[symbol] || {};
     const closes = await seedCloses(kp);
-    out.push({ symbol, price, momentum: momentum([...closes, price]) });
+    out.push({ symbol, price, momentum: momentum([...closes, price]), usdPerQuote, minQty: m.minQty, qtyStep: m.qtyStep });
   }));
   return out;
 }
@@ -72,21 +95,29 @@ async function discover() {
   try {
     const j = await api('/v1/instruments?asset_class=fx');
     const items = j.items ?? j.instruments ?? j ?? [];
-    const symbols = (Array.isArray(items) ? items : []).map((x) => String(x.symbol || x.name || '').toUpperCase()).filter(acceptSymbol);
-    if (symbols.length) return [...new Set(symbols)];
+    const meta = {};
+    for (const x of Array.isArray(items) ? items : []) {
+      const symbol = String(x.symbol || '').toUpperCase();
+      if (!acceptSymbol(symbol)) continue;
+      // Keep min_qty/qty_increment: sizing without them sent fractional
+      // qty on step-1 MASSIVE_FX pairs and the venue refused every order.
+      meta[symbol] = { minQty: Number(x.min_qty), qtyStep: Number(x.qty_increment) };
+    }
+    const symbols = Object.keys(meta);
+    if (symbols.length) return { symbols, meta };
   } catch (e) { console.warn('instruments', e.message); }
-  return FALLBACK;
+  return { symbols: FALLBACK, meta: FALLBACK_META };
 }
 async function cycle(ctx, client) {
   const nowMs = Date.now();
-  const [account, posList, symbols] = await Promise.all([api('/v1/account'), api('/v1/positions'), discover()]);
+  const [account, posList, discovered] = await Promise.all([api('/v1/account'), api('/v1/positions'), discover()]);
   const equity = Number(account.equity ?? account.balance ?? NaN);
   const positions = posList.items ?? posList.positions ?? [];
   if (ctx.baselineEquity == null && Number.isFinite(equity) && equity > 0) {
     journalAppend(journalPath, `EQUITY baseline ${equity}`); ctx.baselineEquity = equity;
   }
   const cumRet = ctx.baselineEquity && Number.isFinite(equity) ? equity / ctx.baselineEquity - 1 : NaN;
-  const qs = await quotes(symbols);
+  const qs = await quotes(discovered.symbols, discovered.meta);
   const elapsedFrac = Math.min(1, Math.max(0, (nowMs - CFG.openMs) / (CFG.deadlineMs - CFG.openMs)));
   const orders = decide({ quotes: qs, positions, equity, dayRet: cumRet, cumRet, nowMs, fillsCount: ctx.fills.size, elapsedFrac }, ctx);
   const results = await runCycle(client, ctx, orders);

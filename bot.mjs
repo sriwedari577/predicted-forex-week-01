@@ -22,7 +22,7 @@ export const PAIRS = Object.freeze({
   'AUD-USD.KRAKEN': 'AUDUSD', 'USD-CAD.KRAKEN': 'USDCAD',
   'EUR-USD.MASSIVE_FX': 'EURUSD', 'GBP-USD.MASSIVE_FX': 'GBPUSD',
   'AUD-USD.MASSIVE_FX': 'AUDUSD', 'USD-CAD.MASSIVE_FX': 'USDCAD',
-  'USD-CHF.MASSIVE_FX': 'USDCHF', 'USD-JPY.MASSIVE_FX': 'USDJPY',
+  'USD-CHF.KRAKEN': 'USDCHF', 'USD-CHF.MASSIVE_FX': 'USDCHF', 'USD-JPY.MASSIVE_FX': 'USDJPY',
   'EUR-JPY.MASSIVE_FX': 'EURJPY', 'EUR-GBP.MASSIVE_FX': 'EURGBP',
   // USD-MXN dropped: not a Kraken pair, its batch error zeroed all quotes.
 });
@@ -30,23 +30,34 @@ export const FX_RE = /^[A-Z]{3}-[A-Z]{3}\.(KRAKEN|MASSIVE_FX)$/;
 export const acceptSymbol = (s) => FX_RE.test(String(s || '').toUpperCase()) && String(s).toUpperCase() in PAIRS;
 export function tag(commit8, n) { return `mf1.${commit8}.${n}`; }
 // USD value of one base unit: quote USD -> price; base USD -> 1; cross -> via
-// quote leg supplied by caller as usdPerQuote (default 1, labelled estimate).
-export function usdPerBase(symbol, price, usdPerQuote = 1) {
+// quote leg supplied by caller as usdPerQuote. No default: a cross without a
+// real conversion leg is NaN (fail-closed), never an assumed 1 — that priced
+// EUR-JPY at 172 USD/EUR and sized it 150x too small (rev17 fix).
+export function usdPerBase(symbol, price, usdPerQuote = NaN) {
   if (!fin(price) || price <= 0) return NaN;
   const [base, quote] = String(symbol).split('.')[0].split('-');
   if (quote === 'USD') return price;
   if (base === 'USD') return 1;
   return fin(usdPerQuote) && usdPerQuote > 0 ? price * usdPerQuote : NaN;
 }
-export function qtyForNotional(symbol, notionalUsd, price, minQty = 0, qtyStep = 0, usdPerQuote = 1) {
+export function qtyForNotional(symbol, notionalUsd, price, minQty = 0, qtyStep = 0, usdPerQuote = NaN) {
   const upb = usdPerBase(symbol, price, usdPerQuote);
   if (!fin(notionalUsd) || notionalUsd <= 0 || !fin(upb) || upb <= 0) return 0;
-  let qty = notionalUsd / upb;
-  if (fin(qtyStep) && qtyStep > 0) qty = Math.floor(qty / qtyStep + 1e-9) * qtyStep;
-  if (fin(minQty) && minQty > 0 && qty < minQty) return 0;
-  return qty > 0 ? Number(qty.toFixed(6)) : 0;
+  // Instrument metadata is mandatory in live sizing: MASSIVE_FX qty_step is 1
+  // (whole base units), KRAKEN 1e-8 with min_qty 4-7. A fractional qty on a
+  // step-1 pair is refused by the venue, so floor to the step exactly.
+  if (!fin(minQty) || minQty < 0 || !fin(qtyStep) || qtyStep <= 0) return 0;
+  let qty = Math.floor(notionalUsd / upb / qtyStep + 1e-9) * qtyStep;
+  qty = Number(qty.toFixed(8));
+  if (qty < minQty) return 0;
+  return qty > 0 ? qty : 0;
 }
-export function notionalUsd(symbol, qty, price, usdPerQuote = 1) {
+export function formatQty(qty, qtyStep = 0) {
+  if (!fin(qty) || qty <= 0) return '0';
+  if (fin(qtyStep) && qtyStep >= 1) return String(Math.floor(qty));
+  return String(Number(qty.toFixed(8)));
+}
+export function notionalUsd(symbol, qty, price, usdPerQuote = NaN) {
   const upb = usdPerBase(symbol, price, usdPerQuote);
   return fin(qty) && fin(upb) ? Math.abs(qty) * upb : NaN;
 }
@@ -169,7 +180,7 @@ export function flattenOrders(positions) {
   const out = [];
   for (const [symbol, qty] of net) {
     if (qty === 0) continue;
-    out.push({ symbol, side: qty > 0 ? 'sell' : 'buy', qty: String(Math.abs(qty)), asset_class: 'fx', type: 'market', time_in_force: 'gtc', reduce: true });
+    out.push({ symbol, side: qty > 0 ? 'sell' : 'buy', qty: formatQty(Math.abs(qty)), asset_class: 'fx', type: 'market', time_in_force: 'gtc', reduce: true });
   }
   return out;
 }
@@ -183,44 +194,55 @@ export function decide(inputs, ctx) {
   if (ctx.latched || gate !== 'ok' || !fxOpen(nowMs)) return [];
   if (!fin(inputs.equity) || inputs.equity <= 0) return [];
   const held = new Map();
+  const quoteOf = new Map((inputs.quotes || []).map((q) => [String(q.symbol).toUpperCase(), q]));
   let gross = 0;
   for (const p of inputs.positions || []) {
     const symbol = String(p.symbol || '').toUpperCase();
     const qty = Number(p.qty ?? 0);
     if (!acceptSymbol(symbol) || !fin(qty)) continue;
     held.set(symbol, (held.get(symbol) ?? 0) + qty);
-    const mark = Number(p.mark_price ?? p.avg_price ?? NaN);
-    const n = notionalUsd(symbol, qty, mark);
+    let mark = Number(p.mark_price ?? p.avg_price ?? NaN);
+    if (!fin(mark) || mark <= 0) mark = Number(quoteOf.get(symbol)?.price ?? NaN);
+    const n = notionalUsd(symbol, qty, mark, quoteOf.get(symbol)?.usdPerQuote);
+    if (qty !== 0 && !fin(n)) return []; // unvalued held position: fail-closed, flatten path already ran
     if (fin(n)) gross += n;
   }
   const pace = fillsPace(inputs.elapsedFrac ?? 0);
   if ((inputs.fillsCount ?? 0) >= pace && phase !== 'derisk') return [];
   const orders = [];
-  let budget = Math.min(inputs.equity * CFG.grossCapFrac - gross, inputs.equity * CFG.sliceFrac * 2);
+  // Up to 4 ranked candidates; runCycle takes at most 2 successes within
+  // budgetUsd, so one venue refusal no longer wastes the whole cycle.
+  const budgetUsd = Math.min(inputs.equity * CFG.grossCapFrac - gross, inputs.equity * CFG.sliceFrac * 2);
+  let budget = budgetUsd;
   const cands = [...(inputs.quotes || [])]
     .filter((q) => acceptSymbol(q.symbol) && fin(q.price) && q.price > 0 && fin(q.momentum) && Math.abs(q.momentum) >= CFG.momentumDeadband)
     .sort((a, b) => Math.abs(b.momentum) - Math.abs(a.momentum));
   for (const q of cands) {
-    if (orders.length >= 2 || budget <= 0) break;
+    if (orders.length >= 4 || budget <= 0) break;
     const symbol = String(q.symbol).toUpperCase();
+    if (orders.some((o) => o.symbol.split('.')[0] === symbol.split('.')[0])) continue; // one venue per underlying per cycle
     const side = q.momentum > 0 ? 'buy' : 'sell';
     const heldQty = held.get(symbol) ?? 0;
     if (heldQty !== 0 && (heldQty > 0) !== (side === 'buy')) continue; // never flip in one slice
     const heldNotional = notionalUsd(symbol, heldQty, q.price, q.usdPerQuote);
     if (fin(heldNotional) && heldNotional >= inputs.equity * CFG.pairCapFrac) continue;
-    const want = Math.min(inputs.equity * CFG.sliceFrac, budget);
+    const pairHeadroom = inputs.equity * CFG.pairCapFrac - (fin(heldNotional) ? heldNotional : 0);
+    const want = Math.min(inputs.equity * CFG.sliceFrac, budgetUsd, pairHeadroom);
     const qty = qtyForNotional(symbol, want, q.price, q.minQty, q.qtyStep, q.usdPerQuote);
     if (qty <= 0) continue;
     const notional = notionalUsd(symbol, qty, q.price, q.usdPerQuote);
     if (!fin(notional) || notional > inputs.equity * 0.25) continue; // hard rule cap
-    orders.push({ symbol, side, qty: String(qty), asset_class: 'fx', type: 'market', time_in_force: 'gtc', notionalUsd: notional, momentum: q.momentum });
-    budget -= notional;
+    orders.push({ symbol, side, qty: formatQty(qty, q.qtyStep), asset_class: 'fx', type: 'market', time_in_force: 'gtc', notionalUsd: notional, budgetUsd, momentum: q.momentum });
   }
   return orders;
 }
 export async function runCycle(client, ctx, orders) {
   const results = [];
+  let successes = 0, spent = 0;
+  const flattening = orders.some((o) => o.reduce);
   for (const o of orders) {
+    if (!flattening && successes >= 2) break;
+    if (!flattening && fin(o.budgetUsd) && fin(o.notionalUsd) && spent + o.notionalUsd > o.budgetUsd + 1e-6) continue;
     const id = ctx.tagger.next();
     const payload = { client_order_id: id, symbol: o.symbol, asset_class: 'fx', side: o.side, type: 'market', qty: o.qty, time_in_force: 'gtc' };
     try {
@@ -229,10 +251,18 @@ export async function runCycle(client, ctx, orders) {
       journalAppend(ctx.journalPath, `RESULT ${id} ${st} ${o.symbol} ${o.qty}`);
       if (st === 'filled') recordFill(ctx, id);
       if (st === 'unknown') setLatch(ctx, 'unknown-result');
+      if (st === 'filled' || st === 'ack') { successes++; spent += fin(o.notionalUsd) ? o.notionalUsd : 0; }
       results.push({ ok: true, filled: st === 'filled', client_order_id: id, why: st });
     } catch (e) {
-      journalAppend(ctx.journalPath, `RESULT ${id} error ${o.symbol} ${o.qty}`);
-      results.push({ ok: false, filled: false, client_order_id: id, why: 'send-error' });
+      // Keep the venue's refusal reason (sanitised, no credentials) — a bare
+      // "error" journal line made rev16 send-errors undiagnosable.
+      const why = String(e?.message || e).replace(/[^\w.:/-]+/g, '_').slice(0, 160);
+      const http = Number(String(e?.message || '').match(/HTTP (\d{3})/)?.[1] || 0);
+      const definitive = http >= 400 && http < 500 && http !== 401 && http !== 403 && http !== 429;
+      journalAppend(ctx.journalPath, `RESULT ${id} ${definitive ? 'error' : 'unknown'} ${o.symbol} ${o.qty} ${why}`);
+      console.error('order error', o.symbol, o.qty, String(e?.message || e).slice(0, 200));
+      results.push({ ok: false, filled: false, client_order_id: id, why: definitive ? 'send-error' : 'unknown' });
+      if (!definitive) { setLatch(ctx, 'send-unknown'); break; } // ambiguous: no fallback, reconcile first
     }
   }
   return results;
