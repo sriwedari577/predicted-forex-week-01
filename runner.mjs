@@ -41,23 +41,31 @@ async function seedCloses(krakenPair) {
   } catch (e) { console.warn('ohlc', krakenPair, e.message); return []; }
 }
 async function quotes(symbols) {
+  // Per-pair fetch: one unknown/slow Kraken pair must never zero all quotes
+  // (batch Ticker is all-or-nothing; USDMXN is not a Kraken pair).
   const wanted = [...new Set(symbols.map((s) => PAIRS[s]).filter(Boolean))];
-  let tick = {};
-  try { tick = await kraken(`Ticker?pair=${wanted.join(',')}`); } catch (e) { console.warn('ticker', e.message); }
   const byPair = {};
-  for (const [k, v] of Object.entries(tick)) {
-    const price = Number(v?.c?.[0]);
-    if (Number.isFinite(price) && price > 0) byPair[k] = price;
-  }
+  await Promise.all(wanted.map(async (kp) => {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const tick = await kraken(`Ticker?pair=${kp}`);
+        for (const [k, v] of Object.entries(tick)) {
+          const price = Number(v?.c?.[0]);
+          if (Number.isFinite(price) && price > 0) byPair[k] = price;
+        }
+        return;
+      } catch (e) { if (attempt) console.warn('ticker', kp, e.message); }
+    }
+  }));
   const priceOf = (kp) => byPair[kp] ?? byPair[`Z${kp.slice(0, 3)}Z${kp.slice(3)}`] ?? byPair[`X${kp.slice(0, 3)}Z${kp.slice(3)}`];
   const out = [];
-  for (const symbol of symbols) {
+  await Promise.all(symbols.map(async (symbol) => {
     const kp = PAIRS[symbol];
     const price = priceOf(kp);
-    if (!Number.isFinite(price)) continue;
+    if (!Number.isFinite(price)) return;
     const closes = await seedCloses(kp);
     out.push({ symbol, price, momentum: momentum([...closes, price]) });
-  }
+  }));
   return out;
 }
 async function discover() {

@@ -24,7 +24,7 @@ export const PAIRS = Object.freeze({
   'AUD-USD.MASSIVE_FX': 'AUDUSD', 'USD-CAD.MASSIVE_FX': 'USDCAD',
   'USD-CHF.MASSIVE_FX': 'USDCHF', 'USD-JPY.MASSIVE_FX': 'USDJPY',
   'EUR-JPY.MASSIVE_FX': 'EURJPY', 'EUR-GBP.MASSIVE_FX': 'EURGBP',
-  'USD-MXN.MASSIVE_FX': 'USDMXN',
+  // USD-MXN dropped: not a Kraken pair, its batch error zeroed all quotes.
 });
 export const FX_RE = /^[A-Z]{3}-[A-Z]{3}\.(KRAKEN|MASSIVE_FX)$/;
 export const acceptSymbol = (s) => FX_RE.test(String(s || '').toUpperCase()) && String(s).toUpperCase() in PAIRS;
