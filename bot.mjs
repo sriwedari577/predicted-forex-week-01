@@ -20,14 +20,16 @@ const fin = (x) => typeof x === 'number' && Number.isFinite(x);
 export const PAIRS = Object.freeze({
   'EUR-USD.KRAKEN': 'EURUSD', 'GBP-USD.KRAKEN': 'GBPUSD',
   'AUD-USD.KRAKEN': 'AUDUSD', 'USD-CAD.KRAKEN': 'USDCAD',
-  'EUR-USD.MASSIVE_FX': 'EURUSD', 'GBP-USD.MASSIVE_FX': 'GBPUSD',
-  'AUD-USD.MASSIVE_FX': 'AUDUSD', 'USD-CAD.MASSIVE_FX': 'USDCAD',
-  'USD-CHF.KRAKEN': 'USDCHF', 'USD-CHF.MASSIVE_FX': 'USDCHF', 'USD-JPY.MASSIVE_FX': 'USDJPY',
-  'EUR-JPY.MASSIVE_FX': 'EURJPY', 'EUR-GBP.MASSIVE_FX': 'EURGBP',
-  // USD-MXN dropped: not a Kraken pair, its batch error zeroed all quotes.
+  'USD-CHF.KRAKEN': 'USDCHF',
+  // Kraken venue only (rev18): MASSIVE_FX orders were refused HTTP 422
+  // triangular_arb (USD-JPY/EUR-JPY live evidence 28 Dec), so no MASSIVE_FX
+  // symbol is allowlisted; USD-MXN also dropped earlier (not a Kraken pair).
 });
 export const FX_RE = /^[A-Z]{3}-[A-Z]{3}\.(KRAKEN|MASSIVE_FX)$/;
-export const acceptSymbol = (s) => FX_RE.test(String(s || '').toUpperCase()) && String(s).toUpperCase() in PAIRS;
+// acceptSymbol = any FX symbol (flatten/held accounting must still see a
+// MASSIVE_FX position if one exists); new entries only from PAIRS above.
+export const acceptSymbol = (s) => FX_RE.test(String(s || '').toUpperCase());
+export const entrySymbol = (s) => String(s || '').toUpperCase() in PAIRS;
 export function tag(commit8, n) { return `mf1.${commit8}.${n}`; }
 // USD value of one base unit: quote USD -> price; base USD -> 1; cross -> via
 // quote leg supplied by caller as usdPerQuote. No default: a cross without a
@@ -215,7 +217,7 @@ export function decide(inputs, ctx) {
   const budgetUsd = Math.min(inputs.equity * CFG.grossCapFrac - gross, inputs.equity * CFG.sliceFrac * 2);
   let budget = budgetUsd;
   const cands = [...(inputs.quotes || [])]
-    .filter((q) => acceptSymbol(q.symbol) && fin(q.price) && q.price > 0 && fin(q.momentum) && Math.abs(q.momentum) >= CFG.momentumDeadband)
+    .filter((q) => entrySymbol(q.symbol) && fin(q.price) && q.price > 0 && fin(q.momentum) && Math.abs(q.momentum) >= CFG.momentumDeadband)
     .sort((a, b) => Math.abs(b.momentum) - Math.abs(a.momentum));
   for (const q of cands) {
     if (orders.length >= 4 || budget <= 0) break;

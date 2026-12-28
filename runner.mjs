@@ -2,14 +2,13 @@
 // Discovery: predicted instruments asset_class=fx (fallback curated majors).
 // Prices/momentum: Kraken public ticker + hourly OHLC seed (no key).
 import { writeFileSync } from 'node:fs';
-import { CFG, PAIRS, acceptSymbol, acquireLock, decide, exitPhase, fetchRetry, fxOpen, journalAppend, makeTagger, momentum, readJournal, runCycle, setLatch, watchdogOnlyLatch } from './bot.mjs';
+import { CFG, PAIRS, acceptSymbol, entrySymbol, acquireLock, decide, exitPhase, fetchRetry, fxOpen, journalAppend, makeTagger, momentum, readJournal, runCycle, setLatch, watchdogOnlyLatch } from './bot.mjs';
 
 const base = (process.env.PREDICTED_API_URL || process.env.CT_API_URL || 'https://api.predicted.gg').replace(/\/+$/, '');
 const commit8 = (process.env.COMMIT8 || process.env.RACE_COMMIT8 || '').toLowerCase();
 const journalPath = process.env.JOURNAL_PATH || './journal.log';
 const pollSec = Math.max(60, Number(process.env.POLL_INTERVAL_SEC) || 300);
-const FALLBACK = ['EUR-USD.KRAKEN', 'GBP-USD.KRAKEN', 'AUD-USD.KRAKEN', 'USD-CAD.KRAKEN',
-  'USD-CHF.MASSIVE_FX', 'USD-JPY.MASSIVE_FX', 'EUR-JPY.MASSIVE_FX', 'EUR-GBP.MASSIVE_FX'];
+const FALLBACK = ['EUR-USD.KRAKEN', 'GBP-USD.KRAKEN', 'AUD-USD.KRAKEN', 'USD-CAD.KRAKEN', 'USD-CHF.KRAKEN'];
 // Last-seen instrument metadata (28 Dec): MASSIVE_FX whole base units,
 // KRAKEN 1e-8 steps with min_qty 4-7. Live discovery overrides these.
 const FALLBACK_META = {
@@ -31,7 +30,7 @@ async function api(path, init = {}) {
   return method === 'GET' ? fetchRetry(once, `GET ${path}`) : once();
 }
 async function kraken(path) {
-  const res = await fetch(`https://api.kraken.com/0/public/${path}`, { signal: AbortSignal.timeout(10000) });
+  const res = await fetch(`https://api.kraken.com/0/public/${path}`, { signal: AbortSignal.timeout(15000) });
   if (!res.ok) throw new Error(`kraken ${res.status}`);
   const j = await res.json();
   if (j.error?.length) throw new Error(`kraken ${j.error.join(';')}`);
@@ -54,7 +53,7 @@ async function quotes(symbols, meta = {}) {
   const wanted = [...new Set([...symbols.map((s) => PAIRS[s]).filter(Boolean), 'GBPUSD', 'USDJPY'])];
   const byPair = {};
   await Promise.all(wanted.map(async (kp) => {
-    for (let attempt = 0; attempt < 2; attempt++) {
+    for (let attempt = 0; attempt < 3; attempt++) {
       try {
         const tick = await kraken(`Ticker?pair=${kp}`);
         for (const [k, v] of Object.entries(tick)) {
@@ -62,7 +61,7 @@ async function quotes(symbols, meta = {}) {
           if (Number.isFinite(price) && price > 0) byPair[k] = price;
         }
         return;
-      } catch (e) { if (attempt) console.warn('ticker', kp, e.message); }
+      } catch (e) { if (attempt === 2) console.warn('ticker', kp, e.message); await new Promise((r) => setTimeout(r, 700 * (attempt + 1))); }
     }
   }));
   const priceOf = (kp) => byPair[kp] ?? byPair[`Z${kp.slice(0, 3)}Z${kp.slice(3)}`] ?? byPair[`X${kp.slice(0, 3)}Z${kp.slice(3)}`];
@@ -80,6 +79,7 @@ async function quotes(symbols, meta = {}) {
   };
   await Promise.all(symbols.map(async (symbol) => {
     const kp = PAIRS[symbol];
+    if (!kp) return;
     const price = priceOf(kp);
     if (!Number.isFinite(price)) return;
     const quoteCcy = symbol.split('.')[0].split('-')[1];
@@ -98,7 +98,7 @@ async function discover() {
     const meta = {};
     for (const x of Array.isArray(items) ? items : []) {
       const symbol = String(x.symbol || '').toUpperCase();
-      if (!acceptSymbol(symbol)) continue;
+      if (!entrySymbol(symbol)) continue; // entry universe only; MASSIVE_FX in quotes() crashes priceOf(undefined)
       // Keep min_qty/qty_increment: sizing without them sent fractional
       // qty on step-1 MASSIVE_FX pairs and the venue refused every order.
       meta[symbol] = { minQty: Number(x.min_qty), qtyStep: Number(x.qty_increment) };

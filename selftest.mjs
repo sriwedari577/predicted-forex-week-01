@@ -54,9 +54,9 @@ const metaQ = (symbol, price, momentum, extra = {}) => ({ symbol, price, momentu
 const orders = decide({ quotes: [metaQ('EUR-USD.KRAKEN', 1.07, 0.002), metaQ('GBP-USD.KRAKEN', 1.27, -0.003), metaQ('AUD-USD.KRAKEN', 0.65, 0.0001)],
   positions: [], equity: 100000, dayRet: 0, cumRet: 0, nowMs: now, fillsCount: 0, elapsedFrac: 0 }, ctx);
 ok(orders.length === 2, 'decide two slices deadband filters third');
-const crossOrders = decide({ quotes: [metaQ('EUR-JPY.MASSIVE_FX', 172.7, 0.004, { usdPerQuote: 1 / 156 }), metaQ('EUR-GBP.MASSIVE_FX', 0.87, -0.003, { usdPerQuote: 1.34 }), metaQ('USD-JPY.MASSIVE_FX', 156, 0.002)],
+const crossOrders = decide({ quotes: [metaQ('EUR-JPY.MASSIVE_FX', 172.7, 0.004, { usdPerQuote: 1 / 156 }), metaQ('EUR-USD.KRAKEN', 1.07, -0.003), metaQ('USD-JPY.MASSIVE_FX', 156, 0.002), metaQ('GBP-USD.KRAKEN', 1.27, 0.0025), metaQ('AUD-USD.KRAKEN', 0.65, 0.002)],
   positions: [], equity: 100000, dayRet: 0, cumRet: 0, nowMs: now, fillsCount: 0, elapsedFrac: 0 }, ctx);
-ok(crossOrders.length === 3 && crossOrders.every((o) => /^\d+$/.test(o.qty) && o.notionalUsd <= 2000.01 && o.notionalUsd > 1900), 'cross orders whole qty near slice');
+ok(crossOrders.length === 3 && crossOrders.every((o) => o.symbol.endsWith('.KRAKEN') && o.notionalUsd <= 2000.01 && o.notionalUsd > 1900), 'kraken-only entries, massive arb pairs excluded');
 ok(decide({ quotes: [metaQ('EUR-JPY.MASSIVE_FX', 172.7, 0.004)], positions: [], equity: 100000, dayRet: 0, cumRet: 0, nowMs: now, fillsCount: 0, elapsedFrac: 0 }, ctx).length === 0, 'cross without leg no order');
 ok(orders.every((o) => o.asset_class === 'fx' && o.notionalUsd <= 2000.01), 'slice cap 2%');
 ok(orders.find((o) => o.symbol.startsWith('GBP')).side === 'sell', 'short momentum sell');

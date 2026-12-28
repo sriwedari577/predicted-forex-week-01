@@ -11,8 +11,10 @@ Gamma-10 MPPM can still go negative; tiny notional caps variance and
 keeps margin use at most 1.6% of equity (16% gross cap x 10% worst-case
 margin rate) so liquidation (the -100 floor) stays remote.
 
-- Universe: FX pairs listed by GET /v1/instruments?asset_class=fx
-  (Kraken majors + Massive FX), fallback curated majors. FX only,
+- Universe: Kraken-venue FX majors only (EUR/USD, GBP/USD, AUD/USD,
+  USD/CAD, USD/CHF) from GET /v1/instruments?asset_class=fx.
+  MASSIVE_FX symbols are excluded from new entries: live orders were
+  refused HTTP 422 triangular_arb (USD-JPY, EUR-JPY, 28 Dec). FX only,
   out_of_class_fills = 0 by construction; bind order never fills.
 - Signal: Kraken public hourly OHLC momentum (6h mean vs prior 18h),
   8bp deadband, long/short by sign, never flip a pair in one slice.
